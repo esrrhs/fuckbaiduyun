@@ -53,13 +53,29 @@ jobs:
             goos: linux
             goarch: amd64
             bin: fuckbaiduyun
+          - os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            bin: fuckbaiduyun
           - os: windows-latest
             goos: windows
             goarch: amd64
             bin: fuckbaiduyun.exe
+            msystem: MINGW64
+            msys_packages: mingw-w64-x86_64-gcc mingw-w64-x86_64-pkg-config
+          - os: windows-11-arm
+            goos: windows
+            goarch: arm64
+            bin: fuckbaiduyun.exe
+            msystem: CLANGARM64
+            msys_packages: mingw-w64-clang-aarch64-gcc mingw-w64-clang-aarch64-pkg-config
           - os: macos-latest
             goos: darwin
             goarch: arm64
+            bin: fuckbaiduyun
+          - os: macos-latest
+            goos: darwin
+            goarch: amd64
             bin: fuckbaiduyun
     runs-on: ${{ matrix.os }}
     steps:
@@ -80,22 +96,32 @@ jobs:
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: ${{ matrix.msystem }}
           update: false
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-pkg-config
+          install: ${{ matrix.msys_packages }}
           path-type: inherit
 
       - name: Build (Unix)
         if: runner.os != 'Windows'
         env:
           CGO_ENABLED: 1
-        run: go build -trimpath -ldflags "-s -w" -o "${{ matrix.bin }}" .
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.goos }}" = "darwin" ] && [ "${{ matrix.goarch }}" = "amd64" ]; then
+            export CGO_CFLAGS="-arch x86_64"
+            export CGO_LDFLAGS="-arch x86_64"
+          fi
+          go build -trimpath -ldflags "-s -w" -o "${{ matrix.bin }}" .
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         env:
           CGO_ENABLED: 1
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: go build -trimpath -ldflags "-s -w -H windowsgui" -o "${{ matrix.bin }}" .
 
       - name: Pack

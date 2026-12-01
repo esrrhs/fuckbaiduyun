@@ -1,8 +1,10 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +17,9 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
+	"github.com/esrrhs/fuckbaiduyun/internal/appcfg"
+	"github.com/esrrhs/fuckbaiduyun/internal/job"
 )
 
 func main() {
@@ -31,10 +36,9 @@ func main() {
 	input := widget.NewEntry()
 	input.SetText(exeDir)
 	output := widget.NewEntry()
-	pass := widget.NewEntry()
-	pass.SetText("123456")
+	pass := widget.NewPasswordEntry()
 
-	split := widget.NewSelect([]string{"1G", "4G", "10G", "20G"}, nil)
+	split := widget.NewSelect([]string{"不拆", "1G", "4G", "10G", "20G"}, nil)
 	split.SetSelected("1G")
 	doSel := widget.NewSelect([]string{"加密", "解密"}, nil)
 	doSel.SetSelected("加密")
@@ -60,6 +64,9 @@ func main() {
 
 	var setRunning func(bool)
 	var fuckButton *widget.Button
+	var cancelButton *widget.Button
+	var cancelJob context.CancelFunc
+
 	swapButton := widget.NewButton("交换", func() {
 		tmp := input.Text
 		input.SetText(output.Text)
@@ -87,6 +94,7 @@ func main() {
 				s.Disable()
 			}
 			fuckButton.Disable()
+			cancelButton.Enable()
 			return
 		}
 		for _, c := range controls {
@@ -99,7 +107,15 @@ func main() {
 			s.Enable()
 		}
 		fuckButton.Enable()
+		cancelButton.Disable()
 	}
+
+	cancelButton = widget.NewButton("取消", func() {
+		if cancelJob != nil {
+			cancelJob()
+		}
+	})
+	cancelButton.Disable()
 
 	fuckButton = widget.NewButton("GO", func() {
 		inPath := strings.TrimSpace(input.Text)
@@ -109,21 +125,29 @@ func main() {
 			return
 		}
 
-		setRunning(true)
-		cur.SetValue(0)
-		curf.SetValue(0)
-
+		cfgPath, err := appcfg.DefaultPath()
 		gConfig.Split = split.Selected
 		gConfig.Do = doSel.Selected
 		gConfig.Input = inPath
 		gConfig.Output = outPath
 		gConfig.Pass = pass.Text
-		saveJson(gConfig)
+		if err != nil {
+			dialog.ShowError(errors.New("保存配置失败："+err.Error()), w)
+		} else if err := appcfg.Save(cfgPath, gConfig); err != nil {
+			dialog.ShowError(errors.New("保存配置失败："+err.Error()), w)
+		}
 
-		gb, _ := strconv.Atoi(strings.TrimSuffix(split.Selected, "G"))
+		setRunning(true)
+		cur.SetValue(0)
+		curf.SetValue(0)
+
+		splitBytes := parseSplit(split.Selected)
 		encrypting := doSel.Selected == "加密"
 		key := pass.Text
-		p := &Progress{}
+		p := &job.Progress{}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelJob = cancel
 
 		stop := make(chan struct{})
 		go func() {
@@ -150,18 +174,24 @@ func main() {
 
 		go func() {
 			defer close(stop)
-			err := dojob(p, inPath, outPath, encrypting, key, 1000*1000*1000*gb)
+			defer cancel()
+			err := job.Do(ctx, p, inPath, outPath, encrypting, key, splitBytes)
 			fyne.Do(func() {
 				if err == nil {
 					cur.SetValue(1)
 					curf.SetValue(1)
 				}
 				setRunning(false)
-				if err != nil {
-					dialog.ShowError(err, w)
+				cancelJob = nil
+				if err == nil {
+					dialog.ShowInformation("完成", "ok", w)
 					return
 				}
-				dialog.ShowInformation("完成", "ok", w)
+				if errors.Is(err, job.ErrCanceled) {
+					dialog.ShowInformation("已取消", "任务已取消", w)
+					return
+				}
+				dialog.ShowError(err, w)
 			})
 		}()
 	})
@@ -170,34 +200,77 @@ func main() {
 		widget.NewLabel("输入："), input, inputButton,
 		widget.NewLabel("输出："), output, outputButton,
 		widget.NewLabel("密码："), pass, swapButton,
-		split, doSel, fuckButton,
+		split, doSel, container.NewGridWithColumns(2, fuckButton, cancelButton),
 	)
-	content := container.NewVBox(form, cur, curf)
+	content := container.NewVBox(
+		form,
+		container.NewBorder(nil, nil, widget.NewLabel("任务："), nil, cur),
+		container.NewBorder(nil, nil, widget.NewLabel("当前文件："), nil, curf),
+	)
 
-	if lg := loadJson(); lg != nil {
-		gConfig = *lg
-		if gConfig.Do != "" {
-			doSel.SetSelected(gConfig.Do)
+	cfgPath, err := appcfg.DefaultPath()
+	if err != nil {
+		log.Printf("config path: %v", err)
+	} else {
+		lg, lerr := appcfg.LoadWithMigration(cfgPath, appcfg.LegacyPath())
+		if lerr != nil {
+			log.Printf("load config: %v", lerr)
+			dialog.ShowError(errors.New("读取配置失败："+lerr.Error()), w)
 		}
-		if gConfig.Split != "" {
-			split.SetSelected(gConfig.Split)
-		}
-		if gConfig.Input != "" {
-			input.SetText(gConfig.Input)
-		}
-		if gConfig.Output != "" {
-			output.SetText(gConfig.Output)
-		}
-		if gConfig.Pass != "" {
-			pass.SetText(gConfig.Pass)
+		if lg != nil {
+			gConfig = *lg
+			if gConfig.Do != "" {
+				doSel.SetSelected(gConfig.Do)
+			}
+			if gConfig.Split != "" {
+				split.SetSelected(gConfig.Split)
+			}
+			if gConfig.Input != "" {
+				input.SetText(gConfig.Input)
+			}
+			if gConfig.Output != "" {
+				output.SetText(gConfig.Output)
+			}
+			if gConfig.Pass != "" {
+				pass.SetText(gConfig.Pass)
+			}
 		}
 	}
 
 	w.SetPadded(true)
 	w.SetContent(content)
-	w.Resize(fyne.NewSize(520, content.MinSize().Height+theme.Padding()*2))
+	w.Resize(fyne.NewSize(560, content.MinSize().Height+theme.Padding()*2))
 	w.SetFixedSize(true)
 	w.ShowAndRun()
+}
+
+func parseSplit(s string) int64 {
+	if s == "不拆" || s == "" {
+		return 0
+	}
+	gb, err := strconv.Atoi(strings.TrimSuffix(s, "G"))
+	if err != nil {
+		return 0
+	}
+	return int64(gb) * 1000 * 1000 * 1000
+}
+
+func initLog() {
+	const logName = "fuck.log"
+	path := logName
+	if dir, err := os.UserCacheDir(); err == nil {
+		dir = filepath.Join(dir, "fuckbaiduyun")
+		if mkErr := os.MkdirAll(dir, 0700); mkErr == nil {
+			path = filepath.Join(dir, logName)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		log.SetFlags(log.LstdFlags)
+		return
+	}
+	log.SetOutput(io.MultiWriter(os.Stdout, f))
+	log.SetFlags(log.LstdFlags)
 }
 
 // colGrid 三列对齐：左右列按最宽控件定宽，中间列拉伸，同一行等高。
@@ -284,46 +357,4 @@ func (g *colGrid) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	}
 }
 
-type Config struct {
-	Input  string `json:"Input"`
-	Output string `json:"Output"`
-	Do     string `json:"Do"`
-	Split  string `json:"Split"`
-	Pass   string `json:"Pass"`
-}
-
-var gConfig Config
-
-func configPath() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ".fuckbaiduyun.json"
-	}
-	return filepath.Join(filepath.Dir(exe), ".fuckbaiduyun.json")
-}
-
-func saveJson(c Config) {
-	f, err := os.OpenFile(configPath(), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_ = json.NewEncoder(f).Encode(&c)
-}
-
-func loadJson() *Config {
-	f, err := os.Open(configPath())
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil
-	}
-	var c Config
-	if err := json.Unmarshal(data, &c); err != nil {
-		return nil
-	}
-	return &c
-}
+var gConfig appcfg.Config
