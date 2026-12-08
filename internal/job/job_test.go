@@ -462,3 +462,131 @@ func TestHeaderPackRoundTrip(t *testing.T) {
 		t.Fatalf("header mismatch:\n%+v\n%+v", got, h)
 	}
 }
+
+func TestEmptyPasswordRejected(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), &Progress{}, inDir, outDir, ModeEncrypt, "", 0)
+	if err != ErrEmptyPassword {
+		t.Fatalf("err=%v, want ErrEmptyPassword", err)
+	}
+}
+
+func TestUpgradeLegacyToNew(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "enc-old")
+	outDir := filepath.Join(dir, "enc-new")
+	backDir := filepath.Join(dir, "back")
+	if err := os.MkdirAll(filepath.Join(inDir, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte("upgrade-me-please")
+	main := filepath.Join(inDir, "sub", "doc.bin"+encSuffix)
+	enc, err := encrypt(plain, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(main, enc, 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldNew, err := HasNewFormat(main)
+	if err != nil || oldNew {
+		t.Fatalf("fixture should be legacy, hasNew=%v err=%v", oldNew, err)
+	}
+
+	p := &Progress{}
+	if err := Run(context.Background(), p, inDir, outDir, ModeUpgrade, "pw", 0); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	outMain := filepath.Join(outDir, "sub", "doc.bin"+encSuffix)
+	has, err := HasNewFormat(outMain)
+	if err != nil || !has {
+		t.Fatalf("upgraded should be new format: has=%v err=%v", has, err)
+	}
+	// 输入未被改写
+	stillOld, err := HasNewFormat(main)
+	if err != nil || stillOld {
+		t.Fatalf("input must stay legacy: has=%v err=%v", stillOld, err)
+	}
+	if err := Do(context.Background(), &Progress{}, outDir, backDir, false, "pw", 0); err != nil {
+		t.Fatalf("decrypt upgraded: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(backDir, "sub", "doc.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("round trip after upgrade: %q", got)
+	}
+}
+
+func TestUpgradeSkipsNewFormat(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	mid := filepath.Join(dir, "mid")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Do(context.Background(), &Progress{}, inDir, mid, true, "k", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), &Progress{}, mid, outDir, ModeUpgrade, "k", 0); err != nil {
+		t.Fatalf("upgrade new: %v", err)
+	}
+	// 已是新格式时跳过，输出目录不应写出副本
+	matches, _ := filepath.Glob(filepath.Join(outDir, "*"+encSuffix))
+	if len(matches) != 0 {
+		t.Fatalf("expected skip without writing, got %v", matches)
+	}
+}
+
+func TestUpgradeWrongPasswordNewFormat(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	mid := filepath.Join(dir, "mid")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Do(context.Background(), &Progress{}, inDir, mid, true, "right", 0); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), &Progress{}, mid, outDir, ModeUpgrade, "wrong", 0)
+	if err != ErrWrongPassword {
+		t.Fatalf("err=%v, want ErrWrongPassword", err)
+	}
+}
+
+func TestCurrentFileSet(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(inDir, "named.bin")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("n"), chunkSize), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p := &Progress{}
+	if err := Do(context.Background(), p, inDir, outDir, true, "k", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.CurrentFile(); !strings.Contains(got, "named.bin") {
+		t.Fatalf("CurrentFile=%q", got)
+	}
+}

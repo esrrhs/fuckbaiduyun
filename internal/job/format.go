@@ -36,6 +36,10 @@ var (
 	ErrCorrupt = errors.New("文件校验失败，文件可能已损坏")
 	// ErrSamePath 表示某个输入文件与输出路径相同。
 	ErrSamePath = errors.New("输入与输出文件路径相同")
+	// ErrEmptyPassword 表示密码为空。
+	ErrEmptyPassword = errors.New("密码不能为空")
+	// ErrAlreadyNewFormat 表示文件已是新格式，升级时可跳过。
+	ErrAlreadyNewFormat = errors.New("已是新格式")
 )
 
 type fileHeader struct {
@@ -150,4 +154,21 @@ func encrypt(data []byte, passphrase string) ([]byte, error) {
 
 func decrypt(data []byte, passphrase string) ([]byte, error) {
 	return crypt(data, passphrase)
+}
+
+// EncSuffix 返回加密文件后缀。
+func EncSuffix() string { return encSuffix }
+
+// HasNewFormat 判断主加密文件是否带有新格式校验头。
+func HasNewFormat(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	hdr, err := tryReadHeader(f)
+	if err != nil {
+		return false, err
+	}
+	return hdr != nil, nil
 }

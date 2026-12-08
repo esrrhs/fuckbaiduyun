@@ -14,26 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 )
-
-// Progress 记录任务与当前文件的进度，可并发读取。
-type Progress struct {
-	jobsTotal atomic.Int32
-	jobsDone  atomic.Int32
-	fileTotal atomic.Int64
-	fileDone  atomic.Int64
-}
-
-// Jobs 返回已完成任务数和任务总数。
-func (p *Progress) Jobs() (done, total int32) {
-	return p.jobsDone.Load(), p.jobsTotal.Load()
-}
-
-// File 返回当前文件已处理字节和总字节。
-func (p *Progress) File() (done, total int64) {
-	return p.fileDone.Load(), p.fileTotal.Load()
-}
 
 func canceled(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
@@ -118,20 +99,44 @@ func partPath(mainPath string, part int) string {
 	return mainPath + "." + strconv.Itoa(part-1)
 }
 
+// Mode 表示任务类型。
+type Mode int
+
+const (
+	// ModeEncrypt 加密明文文件。
+	ModeEncrypt Mode = iota
+	// ModeDecrypt 解密加密文件。
+	ModeDecrypt
+	// ModeUpgrade 将旧格式加密文件转为带校验头的新格式（不修改输入）。
+	ModeUpgrade
+)
+
 // Do 对 input 目录执行加密或解密，结果写入 output。
 // split 为切分字节数，0 表示不拆分。ctx 取消时停止并返回 ErrCanceled。
 func Do(ctx context.Context, p *Progress, input, output string, encrypting bool, key string, split int64) error {
+	mode := ModeEncrypt
+	if !encrypting {
+		mode = ModeDecrypt
+	}
+	return Run(ctx, p, input, output, mode, key, split)
+}
+
+// Run 按 mode 处理目录。
+func Run(ctx context.Context, p *Progress, input, output string, mode Mode, key string, split int64) error {
 	if p == nil {
 		p = &Progress{}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if key == "" {
+		return ErrEmptyPassword
+	}
 
 	input = filepath.Clean(input)
 	output = filepath.Clean(output)
 
-	log.Printf("start input=%s output=%s encrypt=%v split=%d", input, output, encrypting, split)
+	log.Printf("start input=%s output=%s mode=%d split=%d", input, output, mode, split)
 
 	if err := canceled(ctx); err != nil {
 		return err
@@ -158,12 +163,15 @@ func Do(ctx context.Context, p *Progress, input, output string, encrypting bool,
 		if skipName(ss) {
 			continue
 		}
-		if isEncryptedMain(ss) {
-			if !encrypting {
+		switch mode {
+		case ModeEncrypt:
+			if !isEncryptedMain(ss) && !isEncryptedSplit(ss) {
 				jobtotal++
 			}
-		} else if !isEncryptedSplit(ss) && encrypting {
-			jobtotal++
+		case ModeDecrypt, ModeUpgrade:
+			if isEncryptedMain(ss) {
+				jobtotal++
+			}
 		}
 	}
 	p.jobsTotal.Store(jobtotal)
@@ -176,19 +184,26 @@ func Do(ctx context.Context, p *Progress, input, output string, encrypting bool,
 		if skipName(ss) {
 			continue
 		}
-		if isEncryptedMain(ss) {
-			if !encrypting {
-				if err := defuck(ctx, p, key, ss, done, input, output); err != nil {
-					return err
-				}
+		switch mode {
+		case ModeEncrypt:
+			if isEncryptedMain(ss) || isEncryptedSplit(ss) {
+				continue
 			}
-			continue
-		}
-		if isEncryptedSplit(ss) {
-			continue
-		}
-		if encrypting {
 			if err := fuck(ctx, p, key, split, ss, done, input, output); err != nil {
+				return err
+			}
+		case ModeDecrypt:
+			if !isEncryptedMain(ss) {
+				continue
+			}
+			if err := defuck(ctx, p, key, ss, done, input, output); err != nil {
+				return err
+			}
+		case ModeUpgrade:
+			if !isEncryptedMain(ss) {
+				continue
+			}
+			if err := upgradeOne(ctx, p, key, split, ss, done, input, output); err != nil {
 				return err
 			}
 		}
@@ -202,6 +217,7 @@ func Do(ctx context.Context, p *Progress, input, output string, encrypting bool,
 
 func defuck(ctx context.Context, p *Progress, key, ss string, done map[string]struct{}, input, output string) error {
 	ss = filepath.Clean(ss)
+	p.setCurrentFile(ss)
 	log.Printf("start back : %s", ss)
 
 	if _, ok := done[ss]; ok {
@@ -423,6 +439,7 @@ func fuckverify(ctx context.Context, key, ss string, p *Progress, wantSHA256 []b
 
 func fuck(ctx context.Context, p *Progress, key string, split int64, ss string, done map[string]struct{}, input, output string) error {
 	ss = filepath.Clean(ss)
+	p.setCurrentFile(ss)
 	log.Printf("start fuck : %s", ss)
 
 	if _, ok := done[ss]; ok {
@@ -599,4 +616,127 @@ func fuck(ctx context.Context, p *Progress, key string, split int64, ss string, 
 	}
 	log.Printf("end fuck : %d/%d %s sha256=%s parts=%d", n, p.jobsTotal.Load(), ss, hex.EncodeToString(sum), partCount)
 	return nil
+}
+
+func upgradeOne(ctx context.Context, p *Progress, key string, split int64, ss string, done map[string]struct{}, input, output string) error {
+	ss = filepath.Clean(ss)
+	p.setCurrentFile(ss)
+	log.Printf("start upgrade : %s", ss)
+
+	if _, ok := done[ss]; ok {
+		n := p.jobsDone.Add(1)
+		log.Printf("end upgrade skip done : %d/%d %s", n, p.jobsTotal.Load(), ss)
+		return nil
+	}
+	if err := canceled(ctx); err != nil {
+		return err
+	}
+
+	hasNew, err := HasNewFormat(ss)
+	if err != nil {
+		return err
+	}
+	if hasNew {
+		if err := verifyPasswordIfHeader(ss, key); err != nil {
+			return err
+		}
+		n := p.jobsDone.Add(1)
+		done[ss] = struct{}{}
+		if err := saveDone(output, ss); err != nil {
+			return err
+		}
+		log.Printf("end upgrade skip new-format : %d/%d %s", n, p.jobsTotal.Load(), ss)
+		return nil
+	}
+
+	rel, err := filepath.Rel(input, ss)
+	if err != nil {
+		return err
+	}
+	outEnc := filepath.Join(output, rel)
+	if outEnc == ss {
+		return fmt.Errorf("%w：%s", ErrSamePath, ss)
+	}
+
+	tmpRoot, err := os.MkdirTemp("", "fuckbaiduyun-upgrade-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	plainRel := strings.TrimSuffix(rel, encSuffix)
+	tmpPlain := filepath.Join(tmpRoot, "plain", plainRel)
+	if err := os.MkdirAll(filepath.Dir(tmpPlain), 0755); err != nil {
+		return err
+	}
+
+	// 解密到临时明文；输入目录只读，错密码不会改坏原文件。
+	tmpDone := make(map[string]struct{})
+	if err := defuck(ctx, p, key, ss, tmpDone, input, filepath.Join(tmpRoot, "plain")); err != nil {
+		return err
+	}
+	// defuck 会把 jobsDone +1，升级流程后面还要加密，先回退计数。
+	p.jobsDone.Add(-1)
+
+	tmpInRoot := filepath.Join(tmpRoot, "plain")
+	tmpOutRoot := filepath.Join(tmpRoot, "enc")
+	encDone := make(map[string]struct{})
+	if err := fuck(ctx, p, key, split, tmpPlain, encDone, tmpInRoot, tmpOutRoot); err != nil {
+		return err
+	}
+	p.jobsDone.Add(-1)
+
+	tmpEnc := filepath.Join(tmpOutRoot, plainRel+encSuffix)
+	okNew, err := HasNewFormat(tmpEnc)
+	if err != nil {
+		return err
+	}
+	if !okNew {
+		return fmt.Errorf("升级后仍不是新格式：%s", ss)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(outEnc), 0755); err != nil {
+		return err
+	}
+	if err := copyFile(tmpEnc, outEnc); err != nil {
+		return err
+	}
+	// 复制可能的分片
+	for i := 0; ; i++ {
+		src := tmpEnc + "." + strconv.Itoa(i)
+		if _, err := os.Stat(src); err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return err
+		}
+		if err := copyFile(src, outEnc+"."+strconv.Itoa(i)); err != nil {
+			return err
+		}
+	}
+
+	n := p.jobsDone.Add(1)
+	done[ss] = struct{}{}
+	if err := saveDone(output, ss); err != nil {
+		return err
+	}
+	log.Printf("end upgrade : %d/%d %s", n, p.jobsTotal.Load(), ss)
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Close()
 }

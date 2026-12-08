@@ -94,3 +94,29 @@ func TestLoadWithMigrationKeepsExistingNew(t *testing.T) {
 		t.Fatalf("legacy should remain when new exists: %v", err)
 	}
 }
+
+func TestRememberPassDefaultAndClear(t *testing.T) {
+	old := Config{Pass: "secret"}
+	if !old.ShouldRememberPass() {
+		t.Fatal("missing field should default to remember")
+	}
+	cleared := WithRememberPass(old, false)
+	if cleared.ShouldRememberPass() {
+		t.Fatal("expected not remember")
+	}
+	if cleared.Pass != "" {
+		t.Fatalf("pass should be cleared, got %q", cleared.Pass)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := Save(path, cleared); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || got == nil {
+		t.Fatalf("load: %v %+v", err, got)
+	}
+	if got.ShouldRememberPass() || got.Pass != "" {
+		t.Fatalf("persisted remember/pass = %+v", got)
+	}
+}

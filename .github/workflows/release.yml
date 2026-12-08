@@ -134,6 +134,32 @@ jobs:
           mkdir -p dist
           if [ "${{ runner.os }}" = "Windows" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${{ matrix.bin }}' -DestinationPath 'dist/${PKG}.zip'"
+          elif [ "${{ matrix.goos }}" = "darwin" ]; then
+            APP="fuckbaiduyun.app"
+            rm -rf "${APP}"
+            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+            cp "${{ matrix.bin }}" "${APP}/Contents/MacOS/fuckbaiduyun"
+            chmod +x "${APP}/Contents/MacOS/fuckbaiduyun"
+            if [ -f Icon.png ]; then
+              ICONSET="fuckbaiduyun.iconset"
+              rm -rf "${ICONSET}"
+              mkdir "${ICONSET}"
+              sips -z 16 16     Icon.png --out "${ICONSET}/icon_16x16.png"
+              sips -z 32 32     Icon.png --out "${ICONSET}/icon_16x16@2x.png"
+              sips -z 32 32     Icon.png --out "${ICONSET}/icon_32x32.png"
+              sips -z 64 64     Icon.png --out "${ICONSET}/icon_32x32@2x.png"
+              sips -z 128 128   Icon.png --out "${ICONSET}/icon_128x128.png"
+              sips -z 256 256   Icon.png --out "${ICONSET}/icon_128x128@2x.png"
+              sips -z 256 256   Icon.png --out "${ICONSET}/icon_256x256.png"
+              sips -z 512 512   Icon.png --out "${ICONSET}/icon_256x256@2x.png"
+              sips -z 512 512   Icon.png --out "${ICONSET}/icon_512x512.png"
+              sips -z 1024 1024 Icon.png --out "${ICONSET}/icon_512x512@2x.png"
+              iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/icon.icns"
+              rm -rf "${ICONSET}"
+            fi
+            sed "s/__VERSION__/${VER}/g" packaging/macos/Info.plist > "${APP}/Contents/Info.plist"
+            ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/${PKG}.app.zip"
+            tar -czf "dist/${PKG}.tar.gz" "${{ matrix.bin }}"
           else
             tar -czf "dist/${PKG}.tar.gz" "${{ matrix.bin }}"
           fi

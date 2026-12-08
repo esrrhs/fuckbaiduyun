@@ -9,11 +9,12 @@ import (
 
 // Config 保存上次使用的目录、密码和选项。
 type Config struct {
-	Input  string `json:"Input"`
-	Output string `json:"Output"`
-	Do     string `json:"Do"`
-	Split  string `json:"Split"`
-	Pass   string `json:"Pass"`
+	Input        string `json:"Input"`
+	Output       string `json:"Output"`
+	Do           string `json:"Do"`
+	Split        string `json:"Split"`
+	Pass         string `json:"Pass"`
+	RememberPass *bool  `json:"RememberPass,omitempty"`
 }
 
 const (
@@ -40,6 +41,23 @@ func LegacyPath() string {
 		return legacyName
 	}
 	return filepath.Join(filepath.Dir(exe), legacyName)
+}
+
+// ShouldRememberPass 旧配置缺字段时默认记住密码。
+func (c Config) ShouldRememberPass() bool {
+	if c.RememberPass == nil {
+		return true
+	}
+	return *c.RememberPass
+}
+
+// WithRememberPass 返回带 RememberPass 指针的配置副本。
+func WithRememberPass(c Config, remember bool) Config {
+	c.RememberPass = &remember
+	if !remember {
+		c.Pass = ""
+	}
+	return c
 }
 
 // Load 读取 path 处的配置。文件不存在时返回 nil, nil。
